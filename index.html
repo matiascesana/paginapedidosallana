@@ -106,7 +106,7 @@
         // COMBOS / PROMOS POR VOLUMEN  (misma lógica que el panel administrativo)
         // Las reglas viven en la tabla `combos` de Supabase y se administran desde el panel:
         //   requisitos: [{ tipo: 'categoria'|'producto', id, nombre, cantidad }]  (se cumplen TODOS)
-        //   regalos:    [{ id, nombre }]  -> el cliente ELIGE entre ellos
+        //   regalos:    [{ id, nombre }]  -> el cliente ELIGE entre ellos (o se bonifican TODOS si modo_regalos = 'todos')
         //   beneficio:  sin cargo / % de descuento / precio especial por unidad
         //   repetir:    un beneficio por cada grupo completo (24 tinturas = 2 regalos)
         //   cupo_total / cupo_usado: unidades en promo disponibles
@@ -177,6 +177,10 @@
             if (Array.isArray(r) && r.length) return r;
             return c.regalo_producto_id ? [{ id: c.regalo_producto_id, nombre: c.regalo_nombre || '' }] : [];
         };
+        // Modo de bonificación de los productos cargados (se define al crear el combo en el panel):
+        //  'elegir' (por defecto): el cliente elige entre ellos; total = unidades por beneficio x grupos completos.
+        //  'todos': se bonifican TODOS los productos cargados, "uno de cada uno" (x grupos completos).
+        const comboModoTodos = (c) => !!c && c.modo_regalos === 'todos' && comboRegalos(c).length > 1;
         const comboEsPrecioEspecial = (c) =>
             c.beneficio_tipo === 'precio' && c.precio_especial !== null && c.precio_especial !== undefined && c.precio_especial !== '';
         const comboBeneficioTxt = (c) => {
@@ -240,14 +244,19 @@
                 const veces = c.repetir ? grupos : (grupos >= 1 ? 1 : 0);
                 const ganados = veces * (parseInt(c.regalo_cantidad, 10) || 1);
                 const restante = comboCupoRestante(c, origCombos);
+                const todos = comboModoTodos(c);
+                const porProd = veces * (parseInt(c.regalo_cantidad, 10) || 1);
                 let pendiente = Math.min(ganados, restante);
+                let cupoRest = restante;
                 let aplicados = 0;
                 const detalle = [];
                 lineas.forEach(l => {
-                    if (pendiente <= 0) return;
                     if (!giftIds.has(String(l.id)) || l.combo_id || l.precioManual) return;
                     const cant = Number(l.cantidad) || 0;
-                    const ap = Math.min(pendiente, cant);
+                    // 'elegir': unidades libres entre los productos; 'todos': tope por producto (uno de cada uno)
+                    const tope = todos ? Math.min(porProd, cupoRest) : pendiente;
+                    if (tope <= 0) return;
+                    const ap = Math.min(tope, cant);
                     if (ap <= 0) return;
                     const base = Number(l.precio) || 0;
                     const unit = comboPrecioUnitBenef(c, base);
@@ -258,12 +267,27 @@
                     l.combo_id = c.id;
                     l.combo_nombre = c.nombre;
                     l.combo_unid = ap;
-                    pendiente -= ap;
+                    if (todos) cupoRest -= ap; else pendiente -= ap;
                     aplicados += ap;
-                    detalle.push({ nombre: l.nombre, unidades: ap });
+                    detalle.push({ id: l.id, nombre: l.nombre, unidades: ap });
                 });
-                estado.push({ combo: c, progreso, regalos, detalle, ganados, aplicados, restante,
-                              falta: Math.max(0, Math.min(ganados, restante) - aplicados) });
+                // Qué falta agregar para completar el beneficio
+                let faltantes = [];
+                let falta;
+                let ganadosTot = ganados;
+                if (todos) {
+                    ganadosTot = porProd * regalos.length;
+                    let cr = cupoRest;
+                    regalos.forEach(r => {
+                        const ya = (detalle.find(x => String(x.id) === String(r.id)) || { unidades: 0 }).unidades;
+                        const f = Math.max(0, Math.min(porProd - ya, cr));
+                        if (f > 0) { faltantes.push({ id: r.id, nombre: r.nombre, falta: f }); cr -= f; }
+                    });
+                    falta = faltantes.reduce((s, x) => s + x.falta, 0);
+                } else {
+                    falta = Math.max(0, Math.min(ganados, restante) - aplicados);
+                }
+                estado.push({ combo: c, progreso, regalos, detalle, ganados: ganadosTot, aplicados, restante, todos, faltantes, falta });
             });
             return { lineas, estado };
         }
@@ -773,7 +797,9 @@
                 const cant = parseInt(c.regalo_cantidad, 10) || 1;
                 const quedan = comboCupoRestante(c, origCombos);
                 const nombres = regalos.map(r => r.nombre).filter(Boolean);
-                const queTxt = regalos.length > 1
+                const queTxt = comboModoTodos(c)
+                    ? `${cant} de cada uno: ${nombres.join(' + ')}`
+                    : regalos.length > 1
                     ? `${cant} ${cant > 1 ? 'unidades' : 'unidad'} a elección entre: ${nombres.join(' / ')}`
                     : `${cant} × ${nombres[0] || 'producto de la promo'}`;
                 const idxFalta = prog.progreso.findIndex(x => x.tiene < x.req);
@@ -1723,10 +1749,12 @@
                                                         {e.falta > 0 && (
                                                             <div className="mt-2">
                                                                 <p className="text-[11px] text-orange-700 font-black mb-1">
-                                                                    Ganaste {e.falta} {e.falta > 1 ? 'productos' : 'producto'} {comboBeneficioTxt(c)}. {multi ? 'Elegí cuál agregar:' : 'Agregalo:'}
+                                                                    {e.todos
+                                                                        ? `Ganaste ${e.faltantes.map(f => `${f.falta} × ${f.nombre}`).join(' + ')} ${comboBeneficioTxt(c)}. Agregalos:`
+                                                                        : `Ganaste ${e.falta} ${e.falta > 1 ? 'productos' : 'producto'} ${comboBeneficioTxt(c)}. ${multi ? 'Elegí cuál agregar:' : 'Agregalo:'}`}
                                                                 </p>
                                                                 <div className="flex flex-wrap gap-2">
-                                                                    {e.regalos.map(r => {
+                                                                    {(e.todos ? e.faltantes : e.regalos).map(r => {
                                                                         const prod = productosPorId[r.id];
                                                                         const sinStock = !prod || prod.stock <= 0;
                                                                         return (
@@ -1736,7 +1764,7 @@
                                                                                 onClick={() => agregarRegaloCombo(r.id)}
                                                                                 className="bg-orange-500 text-white px-3 py-2 rounded-lg font-black uppercase text-[10px] disabled:bg-gray-300 hover:bg-orange-600"
                                                                             >
-                                                                                + {r.nombre}{sinStock ? ' (sin stock)' : ''}
+                                                                                + {r.nombre}{r.falta > 1 ? ` (faltan ${r.falta})` : ''}{sinStock ? ' (sin stock)' : ''}
                                                                             </button>
                                                                         );
                                                                     })}
@@ -1756,7 +1784,9 @@
                                                     const regalos = comboRegalos(c);
                                                     const cant = parseInt(c.regalo_cantidad, 10) || 1;
                                                     const reqTxt = prog.progreso.map(p => `${p.req} × ${p.nombre}`).join(' + ');
-                                                    const queTxt = regalos.length > 1
+                                                    const queTxt = comboModoTodos(c)
+                                                        ? `${cant} de cada uno: ${regalos.map(r => r.nombre).join(' + ')}`
+                                                        : regalos.length > 1
                                                         ? `${cant} a elección entre ${regalos.map(r => r.nombre).join(' / ')}`
                                                         : `${cant} × ${regalos[0]?.nombre || ''}`;
                                                     return (

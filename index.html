@@ -88,13 +88,6 @@
             to { opacity: 1; transform: translateY(0); }
         }
         .page-fade { animation: fadeInPage 0.4s ease-out; }
-        @keyframes slideInLeft { from { transform: translateX(-100%); } to { transform: translateX(0); } }
-        @keyframes slideInRight { from { transform: translateX(100%); } to { transform: translateX(0); } }
-        .slide-in-left { animation: slideInLeft 0.28s ease-out; }
-        .slide-in-right { animation: slideInRight 0.28s ease-out; }
-        @keyframes toastUp { from { opacity: 0; transform: translate(-50%, 16px); } to { opacity: 1; transform: translate(-50%, 0); } }
-        .toast-up { animation: toastUp 0.3s ease-out forwards; }
-        .edge-tab { writing-mode: vertical-rl; letter-spacing: 0.05em; }
     </style>
 </head>
 <body class="bg-gray-50 text-gray-800">
@@ -190,7 +183,13 @@
         const comboModoTodos = (c) => !!c && c.modo_regalos === 'todos' && comboRegalos(c).length > 1;
         const comboEsPrecioEspecial = (c) =>
             c.beneficio_tipo === 'precio' && c.precio_especial !== null && c.precio_especial !== undefined && c.precio_especial !== '';
+        const esComboPack = (c) => !!c && c.tipo_combo === 'pack';
         const comboBeneficioTxt = (c) => {
+            if (esComboPack(c)) {
+                if (comboEsPrecioEspecial(c)) return `en pack a ${fmtMoney(c.precio_especial)} el conjunto`;
+                const dp = (c.descuento_pct === null || c.descuento_pct === undefined) ? 0 : Number(c.descuento_pct);
+                return `con ${dp}% de descuento`;
+            }
             if (comboEsPrecioEspecial(c)) return `a precio especial (${fmtMoney(c.precio_especial)} c/u)`;
             const d = (c.descuento_pct === null || c.descuento_pct === undefined) ? 100 : Number(c.descuento_pct);
             return d >= 100 ? 'sin cargo' : `con ${d}% de descuento`;
@@ -210,7 +209,11 @@
         const mapaCombos = (lineas) => {
             const m = {};
             (lineas || []).forEach(l => {
-                if (l && l.combo_id && Number(l.combo_unid) > 0) m[l.combo_id] = (m[l.combo_id] || 0) + (Number(l.combo_unid) || 0);
+                if (l && l.combo_id && Number(l.combo_unid) > 0) {
+                    // Pack: todas sus líneas guardan la misma cantidad de packs (combo_sets) y se cuenta una sola vez
+                    if (l.combo_sets !== undefined && l.combo_sets !== null) m[l.combo_id] = Math.max(m[l.combo_id] || 0, Number(l.combo_sets) || 0);
+                    else m[l.combo_id] = (m[l.combo_id] || 0) + (Number(l.combo_unid) || 0);
+                }
             });
             return m;
         };
@@ -223,7 +226,7 @@
         function progresoCombo(c, lineas, infoPorId) {
             const reqs = comboRequisitos(c).filter(r => r && r.id !== null && r.id !== undefined && r.id !== '' && (parseInt(r.cantidad, 10) || 0) > 0);
             const regalos = comboRegalos(c);
-            const giftIds = new Set(regalos.map(r => String(r.id)));
+            const giftIds = new Set(c.tipo_combo === 'pack' ? [] : regalos.map(r => String(r.id)));
             const progreso = reqs.map(r => ({ nombre: r.nombre || '', tipo: r.tipo, req: parseInt(r.cantidad, 10), tiene: 0 }));
             lineas.forEach(l => {
                 if (giftIds.has(String(l.id))) return;
@@ -240,12 +243,52 @@
             return { reqs, regalos, giftIds, progreso, grupos };
         }
 
+        // PACK: llevando TODOS los productos del pack se bonifica el conjunto con un % de descuento
+        // o con un precio total por pack. Cada línea queda con precio promedio (igual que los otros combos).
+        function aplicarPackPuro(c, lineas, infoPorId, origCombos) {
+            const libres = lineas.filter(l => !l.combo_id && !l.precioManual);
+            const { reqs, progreso, grupos } = progresoCombo(c, libres, infoPorId);
+            if (!reqs.length) return null;
+            const veces = c.repetir ? grupos : (grupos >= 1 ? 1 : 0);
+            const restante = comboCupoRestante(c, origCombos);
+            const sets = Math.min(veces, restante);
+            const detalle = [];
+            let ahorro = 0;
+            if (sets > 0) {
+                const partes = reqs.map(r => ({ q: parseInt(r.cantidad, 10), l: libres.find(x => String(x.id) === String(r.id)) }));
+                if (partes.every(x => x.l)) {
+                    const listaSet = partes.reduce((a, x) => a + x.q * (Number(x.l.precio) || 0), 0);
+                    let f;
+                    if (comboEsPrecioEspecial(c)) f = listaSet > 0 ? Math.min(1, Math.max(0, Number(c.precio_especial) || 0) / listaSet) : 1;
+                    else f = 1 - Math.min(100, Math.max(0, Number(c.descuento_pct) || 0)) / 100;
+                    partes.forEach(({ q, l }) => {
+                        const cant = Number(l.cantidad) || 0;
+                        const ap = Math.min(sets * q, cant);
+                        if (ap <= 0 || cant <= 0) return;
+                        const base = Number(l.precio) || 0;
+                        const nuevo = Math.round(((base * (cant - ap)) + (base * f * ap)) / cant * 10000) / 10000;
+                        l.precio_base = base;
+                        l._pc = nuevo;
+                        l.precio = nuevo;
+                        l.combo_id = c.id;
+                        l.combo_nombre = c.nombre;
+                        l.combo_unid = ap;
+                        l.combo_sets = sets;
+                        ahorro += (base - nuevo) * cant;
+                        detalle.push({ id: l.id, nombre: l.nombre, unidades: ap });
+                    });
+                }
+            }
+            return { combo: c, pack: true, progreso, regalos: [], detalle, ganados: veces, aplicados: sets, restante, todos: false, faltantes: [], falta: 0, ahorro };
+        }
+
         // Aplica los combos ELEGIDOS por el cliente. Recibe líneas "limpias" (precio de lista)
         // y devuelve copias con el precio promedio (unidades con beneficio + unidades que se pagan).
         function aplicarCombosPuro(carrito, combosSel, infoPorId, origCombos) {
             const lineas = carrito.map(l => ({ ...l }));
             const estado = [];
             combosSel.forEach(c => {
+                if (esComboPack(c)) { const ep = aplicarPackPuro(c, lineas, infoPorId, origCombos); if (ep) estado.push(ep); return; }
                 const { reqs, regalos, giftIds, progreso, grupos } = progresoCombo(c, lineas, infoPorId);
                 if (!reqs.length || !regalos.length) return;
                 const veces = c.repetir ? grupos : (grupos >= 1 ? 1 : 0);
@@ -372,9 +415,6 @@
             const [avisoCaja, setAvisoCaja] = useState(null); // cartel de precio por caja cerrada
             const [showPromos, setShowPromos] = useState(false); // modal de promos vigentes
             const avisoCajaTimer = useRef(null);
-            const [panelLado, setPanelLado] = useState(null); // 'combos' | 'promos' (panel lateral en móvil)
-            const [avisoCombo, setAvisoCombo] = useState(null); // notificación de combo
-            const avisoComboTimer = useRef(null);
             // Bloqueo para evitar doble envío (doble tap en mobile), que duplicaría
             // el pedido y descontaría el stock dos veces.
             const [isProcessingOrder, setIsProcessingOrder] = useState(false);
@@ -499,9 +539,8 @@
 
             useEffect(() => {
                 const handlePopState = (e) => {
-                    if (showCart || showHistorial || imgAmpliada || detallePedido || catOpen || tipoOpen || showPromos || panelLado) {
+                    if (showCart || showHistorial || imgAmpliada || detallePedido || catOpen || tipoOpen || showPromos) {
                         setShowPromos(false);
-                        setPanelLado(null);
                         setShowCart(false);
                         setShowHistorial(false);
                         setImgAmpliada(null);
@@ -514,13 +553,13 @@
 
                 window.addEventListener('popstate', handlePopState);
                 return () => window.removeEventListener('popstate', handlePopState);
-            }, [showCart, showHistorial, imgAmpliada, detallePedido, catOpen, tipoOpen, showPromos, panelLado]);
+            }, [showCart, showHistorial, imgAmpliada, detallePedido, catOpen, tipoOpen, showPromos]);
 
             useEffect(() => {
-                if (showCart || showHistorial || imgAmpliada || detallePedido || catOpen || tipoOpen || showPromos || panelLado) {
+                if (showCart || showHistorial || imgAmpliada || detallePedido || catOpen || tipoOpen || showPromos) {
                     history.pushState(null, null, window.location.pathname);
                 }
-            }, [showCart, showHistorial, imgAmpliada, detallePedido, catOpen, tipoOpen, showPromos, panelLado]);
+            }, [showCart, showHistorial, imgAmpliada, detallePedido, catOpen, tipoOpen, showPromos]);
 
             useEffect(() => {
                 if (cliente && !categoriaFiltro && !tipoFiltro && !busqueda && productos.length > 0) {
@@ -788,7 +827,7 @@
                 if (prog.grupos >= 1) {
                     const estabaElegido = esElegido(c);
                     toggleCombo(c);
-                    if (!estabaElegido) setPanelLado('combos'); // para elegir el producto de la promo
+                    if (!estabaElegido) setShowPromos(true); // para elegir el producto de la promo
                     return;
                 }
                 const idx = prog.progreso.findIndex(x => x.tiene < x.req);
@@ -799,206 +838,6 @@
                 window.scrollTo({ top: 0, behavior: 'smooth' });
             };
 
-
-            // ---------------------- PANELES LATERALES (combos y promos) ----------------------
-            const catsPromoIds = useMemo(() => categorias.filter(esCategoriaPromos).map(c => String(c.id)), [categorias]);
-            const productosEnPromo = useMemo(
-                () => productos.filter(p => p.stock > 0 && (catsPromoIds.includes(String(p.categoria_id)) || promoVigente(p))),
-                [productos, catsPromoIds]
-            );
-            const estadoDe = (c) => resCombos.estado.find(x => String(x.combo.id) === String(c.id));
-            const comboListo = (c) => { const e = esElegido(c) ? estadoDe(c) : null; return !!e && e.falta === 0 && e.aplicados > 0; };
-            // Hay algo que hacer: cumplió los requisitos y aún no activó / no eligió el bonificado
-            const hayAccionCombos = combosVigentes.some(c => progresoDe(c).grupos >= 1 && !comboListo(c));
-
-            const irACategoriaReq = (r) => {
-                const cat = categoriaDeReq(r);
-                if (!cat) { alert("No se encontró la categoría de esta promo."); return; }
-                setCategoriaFiltro(cat.nombre);
-                setTipoFiltro(null);
-                setPanelLado(null);
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-            };
-
-            const mostrarAvisoCombo = (aviso) => {
-                setAvisoCombo(aviso);
-                if (avisoComboTimer.current) clearTimeout(avisoComboTimer.current);
-                avisoComboTimer.current = setTimeout(() => setAvisoCombo(null), 9000);
-            };
-
-            // Aviso + activación automática cuando el cliente completa los productos del combo
-            const progPrev = useRef(null);
-            const faltaPrev = useRef(null);
-            useEffect(() => {
-                if (loading || !combosLoaded) return;
-                const now = {};
-                combosVigentes.forEach(c => { now[c.id] = progresoDe(c).grupos; });
-                const prev = progPrev.current;
-                progPrev.current = now;
-                if (prev === null) return; // primera carga: no avisar por lo que ya estaba en el carrito
-                let elegido = null;
-                combosVigentes.forEach(c => {
-                    const antes = prev[c.id] || 0;
-                    if (now[c.id] > antes && now[c.id] >= 1) {
-                        const peso = reqsValidosDe(c).reduce((s, r) => s + (parseInt(r.cantidad, 10) || 0), 0);
-                        if (!elegido || peso >= elegido.peso) elegido = { c, peso, nuevo: antes < 1 };
-                    }
-                });
-                if (!elegido) return;
-                if (elegido.nuevo && !esElegido(elegido.c)) toggleCombo(elegido.c);
-                mostrarAvisoCombo({ tipo: elegido.nuevo ? 'requisitos' : 'mas', combo: elegido.c });
-            }, [carrito, combosVigentes, loading, combosLoaded]);
-
-            // Aviso cuando ya eligió el producto bonificado
-            useEffect(() => {
-                if (loading || !combosLoaded) return;
-                const now = {};
-                resCombos.estado.forEach(e => { now[e.combo.id] = e.falta; });
-                const prev = faltaPrev.current;
-                faltaPrev.current = now;
-                if (prev === null) return;
-                resCombos.estado.forEach(e => {
-                    if ((prev[e.combo.id] || 0) > 0 && e.falta === 0 && e.aplicados > 0) {
-                        mostrarAvisoCombo({ tipo: 'completo', combo: e.combo });
-                    }
-                });
-            }, [resCombos, loading, combosLoaded]);
-
-            const renderPanelCombos = () => (
-                <div className="space-y-3">
-                    <p className="text-[10px] font-bold text-gray-500 leading-snug">Seguí los pasos de cada combo: primero elegí tus productos y después el producto bonificado.</p>
-                    {combosVigentes.map(c => {
-                        const prog = progresoDe(c);
-                        const alcanza = prog.grupos >= 1;
-                        const sel = esElegido(c);
-                        const e = sel ? estadoDe(c) : null;
-                        const listo = comboListo(c);
-                        const reqs = reqsValidosDe(c);
-                        const regalos = comboRegalos(c);
-                        const cant = parseInt(c.regalo_cantidad, 10) || 1;
-                        const nombres = regalos.map(r => r.nombre).filter(Boolean);
-                        const queTxt = comboModoTodos(c)
-                            ? `${cant} de cada uno: ${nombres.join(' + ')}`
-                            : regalos.length > 1
-                            ? `${cant} a elección entre: ${nombres.join(' / ')}`
-                            : `${cant} × ${nombres[0] || 'producto de la promo'}`;
-                        return (
-                            <div key={c.id} className={`rounded-2xl border-2 p-3 ${listo ? 'border-green-400 bg-green-50' : alcanza ? 'border-orange-400 bg-orange-50' : 'border-gray-200 bg-white'}`}>
-                                <p className="text-[12px] font-black uppercase text-blue-900 leading-tight">{c.nombre}</p>
-                                <p className="text-[11px] font-black text-green-700 leading-snug mt-0.5">🎁 {queTxt} {comboBeneficioTxt(c)}</p>
-                                <p className="text-[10px] font-bold text-gray-400 mb-2">Quedan {comboCupoRestante(c, origCombos)} en promo{c.repetir ? ' · se repite por cada grupo completo' : ''}</p>
-
-                                {/* PASO 1 */}
-                                <div className="flex gap-2 items-start">
-                                    <span className={`shrink-0 w-5 h-5 rounded-full text-white text-[10px] font-black flex items-center justify-center ${alcanza ? 'bg-green-600' : 'bg-blue-900'}`}>{alcanza ? '✓' : '1'}</span>
-                                    <div className="flex-1 min-w-0">
-                                        <p className="text-[11px] font-black uppercase text-gray-700 leading-tight">Seleccioná tus productos</p>
-                                        {prog.progreso.map((x, i) => {
-                                            const ok = x.tiene >= x.req;
-                                            const pct = Math.min(100, Math.round((x.tiene / x.req) * 100));
-                                            return (
-                                                <div key={i} className="mt-1.5">
-                                                    <p className="text-[11px] font-bold text-gray-600 leading-snug">
-                                                        {x.tipo === 'producto' ? `${x.req} × ${x.nombre}` : `${x.req} productos en la categoría ${x.nombre}`}
-                                                    </p>
-                                                    <div className="flex items-center gap-2 mt-0.5">
-                                                        <div className="flex-1 h-2 bg-gray-200 rounded-full overflow-hidden">
-                                                            <div className={`h-full rounded-full ${ok ? 'bg-green-500' : 'bg-orange-400'}`} style={{ width: pct + '%' }}></div>
-                                                        </div>
-                                                        <span className={`text-[10px] font-black ${ok ? 'text-green-600' : 'text-gray-500'}`}>{Math.min(x.tiene, x.req)}/{x.req}</span>
-                                                    </div>
-                                                    {!ok && (
-                                                        <button onClick={() => irACategoriaReq(reqs[i])} className="mt-1.5 w-full bg-blue-900 text-white py-2 rounded-lg font-black text-[10px] uppercase active:scale-95">
-                                                            Ir a {x.nombre} →
-                                                        </button>
-                                                    )}
-                                                </div>
-                                            );
-                                        })}
-                                    </div>
-                                </div>
-
-                                {/* PASO 2 */}
-                                <div className="flex gap-2 items-start mt-3">
-                                    <span className={`shrink-0 w-5 h-5 rounded-full text-white text-[10px] font-black flex items-center justify-center ${listo ? 'bg-green-600' : alcanza ? 'bg-orange-500' : 'bg-gray-300'}`}>{listo ? '✓' : '2'}</span>
-                                    <div className="flex-1 min-w-0">
-                                        <p className={`text-[11px] font-black uppercase leading-tight ${alcanza ? 'text-gray-700' : 'text-gray-400'}`}>Elegí tu producto bonificado</p>
-                                        {!alcanza && (
-                                            <p className="text-[10px] font-bold text-gray-400 leading-snug mt-1">Se habilita al completar el paso 1. Podrás elegir: {nombres.join(' / ')} ({comboBeneficioTxt(c)}).</p>
-                                        )}
-                                        {alcanza && !sel && (
-                                            <button onClick={() => toggleCombo(c)} className="mt-1.5 w-full bg-green-600 text-white py-2 rounded-lg font-black text-[10px] uppercase active:scale-95">Activar esta promo</button>
-                                        )}
-                                        {alcanza && sel && e && e.falta > 0 && (
-                                            <div className="mt-1.5">
-                                                <p className="text-[11px] font-black text-orange-700 leading-snug mb-1.5">
-                                                    {e.todos
-                                                        ? `¡Listo! Agregá: ${e.faltantes.map(f => `${f.falta} × ${f.nombre}`).join(' + ')}`
-                                                        : `¡Listo! ${e.regalos.length > 1 ? `Elegí ${e.falta > 1 ? e.falta + ' productos' : '1 producto'} sin cargo:` : 'Agregalo:'}`}
-                                                </p>
-                                                <div className="flex flex-col gap-1.5">
-                                                    {(e.todos ? e.faltantes : e.regalos).map(r => {
-                                                        const prod = productosPorId[r.id];
-                                                        const sinStock = !prod || prod.stock <= 0;
-                                                        return (
-                                                            <button key={r.id} disabled={sinStock} onClick={() => agregarRegaloCombo(r.id)}
-                                                                className="w-full text-left bg-orange-500 text-white px-3 py-2 rounded-lg font-black uppercase text-[10px] leading-tight disabled:bg-gray-300 active:scale-95">
-                                                                + {r.nombre}{r.falta > 1 ? ` (faltan ${r.falta})` : ''}{sinStock ? ' (sin stock)' : ''}
-                                                            </button>
-                                                        );
-                                                    })}
-                                                </div>
-                                            </div>
-                                        )}
-                                        {listo && (
-                                            <div className="mt-1.5">
-                                                {e.detalle.map((d, idx) => (
-                                                    <p key={idx} className="text-[11px] font-black uppercase text-green-700 leading-snug">🎁 {d.unidades} × {d.nombre} {comboBeneficioTxt(c)}</p>
-                                                ))}
-                                                <p className="text-[10px] font-black text-green-600 mt-0.5">¡Promo aplicada a tu pedido!</p>
-                                            </div>
-                                        )}
-                                        {alcanza && sel && (
-                                            <button onClick={() => toggleCombo(c)} className="mt-2 w-full bg-white text-red-500 border border-red-200 py-1.5 rounded-lg font-black text-[10px] uppercase active:scale-95">Quitar esta promo</button>
-                                        )}
-                                    </div>
-                                </div>
-                            </div>
-                        );
-                    })}
-                </div>
-            );
-
-            const renderPanelPromos = () => (
-                <div className="space-y-2">
-                    {productosEnPromo.map(p => {
-                        const enP = promoVigente(p);
-                        const precio = enP ? Number(p.promo_precio) : Number(p.precio);
-                        const enCar = carrito.find(i => i.id === p.id);
-                        return (
-                            <div key={p.id} className="bg-white border border-orange-200 rounded-xl p-2 flex gap-2 items-center">
-                                <img
-                                    src={`${SUPABASE_URL}/storage/v1/object/public/promo_images/${p.imagen}`}
-                                    alt={p.nombre}
-                                    onClick={() => ampliarImagen(`${SUPABASE_URL}/storage/v1/object/public/promo_images/${p.imagen}`)}
-                                    className="w-12 h-12 shrink-0 object-contain bg-gray-50 rounded-lg"
-                                />
-                                <div className="flex-1 min-w-0">
-                                    <p className="text-[10px] font-bold uppercase text-gray-600 leading-tight">{p.nombre}</p>
-                                    <p className="leading-tight mt-0.5">
-                                        <span className="text-blue-900 font-black text-[13px]">{fmtMoney(precio)}</span>
-                                        {enP && <span className="line-through text-gray-400 text-[10px] ml-1">{fmtMoney(p.precio)}</span>}
-                                    </p>
-                                    {enP && <p className="text-[9px] font-black text-orange-600 leading-tight">🔥 Precio especial hasta {parseInt(p.promo_cupo, 10)} u.</p>}
-                                    {enCar && <p className="text-[9px] font-black text-green-600 leading-tight">En tu pedido: {enCar.cantidad}</p>}
-                                </div>
-                                <button onClick={() => agregarAlCarrito(p)} className="shrink-0 bg-blue-900 text-white px-2.5 py-2 rounded-lg font-black text-[10px] uppercase active:scale-95">+ Agregar</button>
-                            </div>
-                        );
-                    })}
-                </div>
-            );
-
             // Tarjeta de combo: se ve como un producto más, con la descripción completa
             const renderComboCard = (c) => {
                 const prog = progresoDe(c);
@@ -1008,7 +847,9 @@
                 const cant = parseInt(c.regalo_cantidad, 10) || 1;
                 const quedan = comboCupoRestante(c, origCombos);
                 const nombres = regalos.map(r => r.nombre).filter(Boolean);
-                const queTxt = comboModoTodos(c)
+                const queTxt = esComboPack(c)
+                    ? 'los productos juntos'
+                    : comboModoTodos(c)
                     ? `${cant} de cada uno: ${nombres.join(' + ')}`
                     : regalos.length > 1
                     ? `${cant} ${cant > 1 ? 'unidades' : 'unidad'} a elección entre: ${nombres.join(' / ')}`
@@ -1022,7 +863,7 @@
                     <div key={`combo-${c.id}`} className={`bg-white p-4 rounded-[2rem] shadow-sm border-2 ${sel ? 'border-green-400' : 'border-orange-300'} flex gap-4 items-start relative overflow-hidden`}>
                         <div className="w-24 h-24 flex-shrink-0 rounded-2xl flex flex-col items-center justify-center text-white" style={{ background: 'linear-gradient(135deg,#ff7e29,#e63946)' }}>
                             <span className="text-4xl leading-none">🎁</span>
-                            <span className="text-[9px] font-black tracking-widest mt-1">COMBO</span>
+                            <span className="text-[9px] font-black tracking-widest mt-1">{esComboPack(c) ? 'PACK' : 'COMBO'}</span>
                         </div>
                         <div className="flex-1 min-w-0">
                             <h3 className="text-[13px] font-black uppercase text-blue-900 leading-tight mb-1">{c.nombre}</h3>
@@ -1248,7 +1089,7 @@
                     const stockActual = prodActual?.stock ?? 0;
                     // Las líneas con combo se guardan con precio promedio: volvemos al precio de lista
                     // y dejamos que los combos se recalculen sobre el carrito editado.
-                    const { combo_id, combo_unid, combo_nombre, precio_base, _pc, _pa_prev, subtotal, ...base } = p;
+                    const { combo_id, combo_unid, combo_sets, combo_nombre, precio_base, _pc, _pa_prev, subtotal, ...base } = p;
                     const precioLista = (combo_id && precio_base !== undefined && precio_base !== null) ? Number(precio_base) : p.precio;
                     return {
                         ...prodActual,
@@ -1376,6 +1217,7 @@
                             combo_id: l.combo_id,
                             combo_nombre: l.combo_nombre,
                             combo_unid: l.combo_unid,
+                            ...(l.combo_sets !== undefined ? { combo_sets: l.combo_sets } : {}),
                             precio_base: l.precio_base,
                             _pc: l._pc,
                             _pa_prev: null
@@ -1520,86 +1362,6 @@
                             </div>
                         </div>
                     )}
-                    {avisoCombo && (
-                        <div className="toast-up fixed left-1/2 bottom-24 z-[75] w-[92%] max-w-md bg-white border-2 border-orange-500 shadow-2xl rounded-2xl p-3 flex gap-3 items-start">
-                            <span className="text-2xl leading-none">{avisoCombo.tipo === 'completo' ? '🎉' : '✅'}</span>
-                            <div className="flex-1 min-w-0 text-[12px] leading-snug text-gray-700">
-                                <p className="font-black text-orange-600 uppercase text-[11px]">
-                                    {avisoCombo.tipo === 'completo' ? '¡Promo completa!' : avisoCombo.tipo === 'mas' ? '¡Sumaste más beneficios!' : '¡Productos seleccionados!'}
-                                </p>
-                                {avisoCombo.tipo === 'completo' ? (
-                                    <p>Ya elegiste el producto bonificado de la promo <b>{avisoCombo.combo.nombre}</b>.</p>
-                                ) : avisoCombo.tipo === 'mas' ? (
-                                    <p>Completaste otro grupo de la promo <b>{avisoCombo.combo.nombre}</b>. Elegí el producto bonificado que te falta.</p>
-                                ) : (
-                                    <p>Se seleccionaron los productos de la promo <b>{avisoCombo.combo.nombre}</b>. Ahora elegí el <b>producto bonificado</b>.</p>
-                                )}
-                                {avisoCombo.tipo !== 'completo' && (
-                                    <button onClick={() => { setPanelLado('combos'); setAvisoCombo(null); }} className="xl:hidden mt-2 bg-orange-500 text-white px-3 py-1.5 rounded-lg font-black uppercase text-[10px] active:scale-95">Elegir producto bonificado</button>
-                                )}
-                                {avisoCombo.tipo !== 'completo' && (
-                                    <p className="hidden xl:block text-[10px] font-black text-orange-600 mt-1">👈 Elegilo en el panel de combos</p>
-                                )}
-                            </div>
-                            <button onClick={() => setAvisoCombo(null)} className="text-xl leading-none text-gray-400 px-1">×</button>
-                        </div>
-                    )}
-
-                    {/* Pestañas laterales (móvil / tablet) */}
-                    {combosVigentes.length > 0 && !panelLado && (
-                        <button
-                            onClick={() => { setPanelLado('combos'); cargarCombos(); }}
-                            className={`edge-tab xl:hidden fixed left-0 top-1/3 z-30 py-3 px-1.5 rounded-r-2xl border-2 border-l-0 shadow-lg font-black text-[11px] uppercase ${hayAccionCombos ? 'bg-orange-500 text-white border-orange-600 animate-pulse' : 'bg-amber-100 text-amber-800 border-amber-300'}`}
-                        >
-                            🎁 Combos ({combosVigentes.length})
-                        </button>
-                    )}
-                    {productosEnPromo.length > 0 && !panelLado && (
-                        <button
-                            onClick={() => setPanelLado('promos')}
-                            className="edge-tab xl:hidden fixed right-0 top-1/3 z-30 py-3 px-1.5 rounded-l-2xl border-2 border-r-0 shadow-lg font-black text-[11px] uppercase bg-red-500 text-white border-red-600"
-                        >
-                            🔥 Promos ({productosEnPromo.length})
-                        </button>
-                    )}
-
-                    {/* Paneles fijos a los costados (pantallas grandes) */}
-                    {combosVigentes.length > 0 && (
-                        <aside className="hidden xl:block fixed left-3 top-24 bottom-52 w-[280px] z-30 bg-amber-50/95 border-2 border-amber-200 rounded-2xl shadow-lg p-3 overflow-y-auto no-scrollbar">
-                            <h3 className="text-[13px] font-black text-amber-800 uppercase mb-2">🎁 Combos vigentes</h3>
-                            {renderPanelCombos()}
-                        </aside>
-                    )}
-                    {productosEnPromo.length > 0 && (
-                        <aside className="hidden xl:block fixed right-3 top-24 bottom-28 w-[280px] z-30 bg-red-50/95 border-2 border-red-200 rounded-2xl shadow-lg p-3 overflow-y-auto no-scrollbar">
-                            <h3 className="text-[13px] font-black text-red-600 uppercase mb-2">🔥 Promociones</h3>
-                            {renderPanelPromos()}
-                        </aside>
-                    )}
-
-                    {/* Cajón lateral (móvil / tablet) */}
-                    {panelLado && (
-                        <div className="xl:hidden fixed inset-0 z-[70] bg-black/50" onClick={() => setPanelLado(null)}>
-                            <div
-                                onClick={(e) => e.stopPropagation()}
-                                className={`absolute top-0 bottom-0 w-[88%] max-w-sm shadow-2xl flex flex-col ${panelLado === 'combos' ? 'left-0 slide-in-left rounded-r-3xl bg-amber-50' : 'right-0 slide-in-right rounded-l-3xl bg-red-50'}`}
-                            >
-                                <div className="flex justify-between items-center px-4 pt-4 pb-2">
-                                    <h3 className={`text-[14px] font-black uppercase ${panelLado === 'combos' ? 'text-amber-800' : 'text-red-600'}`}>
-                                        {panelLado === 'combos' ? '🎁 Combos vigentes' : '🔥 Promociones'}
-                                    </h3>
-                                    <button onClick={() => setPanelLado(null)} className="text-3xl leading-none text-gray-400 px-2">×</button>
-                                </div>
-                                <div className="flex-1 overflow-y-auto px-4 pb-4 no-scrollbar">
-                                    {panelLado === 'combos' ? renderPanelCombos() : renderPanelPromos()}
-                                </div>
-                                <div className="p-3 border-t border-black/5">
-                                    <button onClick={() => setPanelLado(null)} className="w-full bg-blue-900 text-white py-3 rounded-xl font-black uppercase text-[12px]">Seguir comprando</button>
-                                </div>
-                            </div>
-                        </div>
-                    )}
-
                     <header className="bg-white/95 backdrop-blur-sm p-3 shadow-sm sticky top-0 z-40 border-b border-gray-100">
                         <div className="max-w-2xl mx-auto flex items-center justify-between">
                             <div className="flex flex-col">
@@ -1674,8 +1436,8 @@
                     <main className="p-4 flex-grow max-w-2xl mx-auto w-full">
                         {combosVigentes.length > 0 && (
                             <button
-                                onClick={() => setPanelLado('combos')}
-                                className={`xl:hidden w-full mb-4 py-3 rounded-2xl font-black uppercase text-[12px] border-2 shadow-sm active:scale-[0.98] transition-transform ${hayPromoSinElegir ? 'bg-orange-500 text-white border-orange-600' : 'bg-amber-50 text-amber-800 border-amber-200'}`}
+                                onClick={() => setShowPromos(true)}
+                                className={`w-full mb-4 py-3 rounded-2xl font-black uppercase text-[12px] border-2 shadow-sm active:scale-[0.98] transition-transform ${hayPromoSinElegir ? 'bg-orange-500 text-white border-orange-600' : 'bg-amber-50 text-amber-800 border-amber-200'}`}
                             >
                                 🎁 Promos vigentes ({combosVigentes.length}){hayPromoSinElegir ? ' · ¡Ya cumplís una!' : ''}
                             </button>
@@ -2075,7 +1837,9 @@
                                                     const regalos = comboRegalos(c);
                                                     const cant = parseInt(c.regalo_cantidad, 10) || 1;
                                                     const reqTxt = prog.progreso.map(p => `${p.req} × ${p.nombre}`).join(' + ');
-                                                    const queTxt = comboModoTodos(c)
+                                                    const queTxt = esComboPack(c)
+                                                        ? 'los productos juntos'
+                                                        : comboModoTodos(c)
                                                         ? `${cant} de cada uno: ${regalos.map(r => r.nombre).join(' + ')}`
                                                         : regalos.length > 1
                                                         ? `${cant} a elección entre ${regalos.map(r => r.nombre).join(' / ')}`
